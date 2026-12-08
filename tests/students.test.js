@@ -1,5 +1,7 @@
-const { describe, it, before, after, beforeEach } = require('node:test');
+const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { PassThrough } = require('node:stream');
+const http = require('node:http');
 const { createApp } = require('../src/app');
 const { createStudentModel } = require('../src/models/studentModel');
 
@@ -125,31 +127,14 @@ function createInMemoryStudentModel() {
 describe('Student Management REST API', () => {
   const model = createInMemoryStudentModel();
   let dbConnected = true;
-  let server;
-  let baseUrl;
-
-  before(async () => {
-    const app = createApp({
-      studentModel: model,
-      verifyConnection: async () => {
-        if (!dbConnected) {
-          throw new Error('connect ECONNREFUSED 127.0.0.1:3306');
-        }
-        return { connected: true, database: 'student_management_db' };
-      },
-    });
-
-    await new Promise((resolve) => {
-      server = app.listen(0, '127.0.0.1', () => {
-        const { port } = server.address();
-        baseUrl = `http://127.0.0.1:${port}`;
-        resolve();
-      });
-    });
-  });
-
-  after(async () => {
-    await new Promise((resolve) => server.close(resolve));
+  const app = createApp({
+    studentModel: model,
+    verifyConnection: async () => {
+      if (!dbConnected) {
+        throw new Error('connect ECONNREFUSED 127.0.0.1:3306');
+      }
+      return { connected: true, database: 'student_management_db' };
+    },
   });
 
   beforeEach(() => {
@@ -158,12 +143,46 @@ describe('Student Management REST API', () => {
   });
 
   async function requestJson(path, options = {}) {
-    const res = await fetch(`${baseUrl}${path}`, {
-      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-      ...options,
+    const method = (options.method || 'GET').toUpperCase();
+    const bodyText = options.body || '';
+    const headers = {
+      'content-type': 'application/json',
+      ...(bodyText ? { 'content-length': String(Buffer.byteLength(bodyText)) } : {}),
+      ...(options.headers || {}),
+    };
+
+    const socket = new PassThrough();
+    socket.remoteAddress = '127.0.0.1';
+
+    const req = new http.IncomingMessage(socket);
+    req.url = path;
+    req.method = method;
+    req.headers = headers;
+    if (bodyText) {
+      req.push(bodyText);
+    }
+    req.push(null);
+
+    return new Promise((resolve, reject) => {
+      const res = new http.ServerResponse(req);
+      const chunks = [];
+
+      res.write = (chunk) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        return true;
+      };
+      res.end = (chunk) => {
+        if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        const raw = Buffer.concat(chunks).toString('utf8');
+        try {
+          resolve({ status: res.statusCode, body: raw ? JSON.parse(raw) : null });
+        } catch (err) {
+          reject(err);
+        }
+      };
+
+      app(req, res, reject);
     });
-    const body = await res.json();
-    return { status: res.status, body };
   }
 
   const validStudent = {
